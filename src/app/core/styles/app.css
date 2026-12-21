@@ -1,0 +1,19 @@
+@import 'tailwindcss';
+
+body {
+  @apply bg-white text-sm text-gray-900;
+}
+
+@layer components {
+  .btn {
+    @apply rounded border border-gray-300 bg-white px-2 py-1 text-xs hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    @apply border-gray-900 bg-gray-900 text-white hover:bg-gray-700;
+  }
+
+  .btn-danger {
+    @apply border-red-300 text-red-700 hover:bg-red-50;
+  }
+}
