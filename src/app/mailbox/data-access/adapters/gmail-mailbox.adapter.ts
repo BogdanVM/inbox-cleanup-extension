@@ -10,11 +10,16 @@ import type {
   Message,
   MessageId,
 } from '../types/mailbox.types';
+import type { MessageCache } from '../types/message-cache.types';
 import { GmailApiClient, GmailApiError, type GmailApiClientOptions } from './gmail-api.client';
 import {
+  HISTORY_TYPES,
+  MESSAGE_FORMAT_VERSION,
   METADATA_HEADERS,
+  toCacheChanges,
   toLabel,
   toMessage,
+  type GmailHistoryPage,
   type GmailLabel,
   type GmailMessage,
 } from './gmail-api.mappers';
@@ -24,14 +29,25 @@ const BATCH_MODIFY_MAX_IDS = 1000;
 /** The quota budget sets the pace (about 4 reads a second); a few requests in flight keep up. */
 const PARALLEL_REQUESTS = 4;
 
+export interface GmailMailboxDeps {
+  tokens: AccessTokenProvider;
+  cache: MessageCache;
+  client?: GmailApiClientOptions;
+}
+
+/**
+ * Gmail behind the Mailbox port. Message metadata is cached on the device and kept in sync
+ * through Gmail's history, so a rescan only reads messages it hasn't seen before.
+ */
 export class GmailMailbox implements Mailbox {
+  private readonly tokens: AccessTokenProvider;
+  private readonly cache: MessageCache;
   private readonly client: GmailApiClient;
 
-  constructor(
-    private readonly tokens: AccessTokenProvider,
-    clientOptions?: GmailApiClientOptions,
-  ) {
-    this.client = new GmailApiClient(tokens, clientOptions);
+  constructor({ tokens, cache, client }: GmailMailboxDeps) {
+    this.tokens = tokens;
+    this.cache = cache;
+    this.client = new GmailApiClient(tokens, client);
   }
 
   async connect(): Promise<void> {
@@ -53,16 +69,25 @@ export class GmailMailbox implements Mailbox {
     limit: number,
     onProgress?: (progress: ListProgress) => void,
   ): Promise<Message[]> {
+    await this.syncCache();
     const ids = await this.listMessageIds(query, limit);
-    let loaded = 0;
+    const cached = await this.cache.getMany(ids);
+    const missing = ids.filter((id) => !cached.has(id));
+
+    let loaded = ids.length - missing.length;
     onProgress?.({ loaded, total: ids.length });
 
-    const messages = await mapInParallel(ids, PARALLEL_REQUESTS, async (id) => {
+    const fetched = await mapInParallel(missing, PARALLEL_REQUESTS, async (id) => {
       const message = await this.getMessage(id);
+      // Cached one by one, so a scan that stops halfway keeps what it already paid for.
+      if (message) await this.cache.putMany([message]);
       onProgress?.({ loaded: ++loaded, total: ids.length });
       return message;
     });
-    return messages.filter((message): message is Message => message !== null);
+
+    const byId = new Map(cached);
+    for (const message of fetched) if (message) byId.set(message.id, message);
+    return ids.flatMap((id) => byId.get(id) ?? []);
   }
 
   // Trash is the TRASH label (Gmail's labels guide lists it as manually applicable). Setting it
@@ -85,6 +110,50 @@ export class GmailMailbox implements Mailbox {
         removeLabelIds: remove,
       });
     }
+  }
+
+  /**
+   * Brings cached labels up to date with what changed in Gmail since the last sync, including
+   * Winnow's own changes. Starts over when there's no usable sync state: first run, a new
+   * message format, or history Gmail no longer keeps (it promises about a week).
+   */
+  private async syncCache(): Promise<void> {
+    const state = await this.cache.getSyncState();
+    if (state?.format === MESSAGE_FORMAT_VERSION) {
+      try {
+        const cursor = await this.applyHistorySince(state.cursor);
+        await this.cache.setSyncState({ cursor, format: MESSAGE_FORMAT_VERSION });
+        return;
+      } catch (error) {
+        if (!(error instanceof GmailApiError && error.status === 404)) throw error;
+      }
+    }
+
+    await this.cache.clear();
+    // Taken before any message is read: changes made while the cache fills up are replayed
+    // on the next sync, which is harmless because adding or removing a label twice is a no-op.
+    const profile = await this.client.get<{ historyId: string }>('/profile', COST.getProfile);
+    await this.cache.setSyncState({ cursor: profile.historyId, format: MESSAGE_FORMAT_VERSION });
+  }
+
+  /** Applies every history page since `startHistoryId`. Returns the mailbox's current one. */
+  private async applyHistorySince(startHistoryId: string): Promise<string> {
+    let pageToken: string | undefined;
+    let current: string;
+    do {
+      const params = new URLSearchParams({ startHistoryId, maxResults: String(PAGE_SIZE_MAX) });
+      for (const type of HISTORY_TYPES) params.append('historyTypes', type);
+      if (pageToken) params.set('pageToken', pageToken);
+
+      const page = await this.client.get<GmailHistoryPage>('/history', COST.historyList, params);
+      const { labelDeltas, deletedIds } = toCacheChanges(page.history ?? []);
+      await this.cache.applyLabelDeltas(labelDeltas);
+      await this.cache.delete(deletedIds);
+
+      current = page.historyId;
+      pageToken = page.nextPageToken;
+    } while (pageToken);
+    return current;
   }
 
   private async listMessageIds(query: string, limit: number): Promise<string[]> {

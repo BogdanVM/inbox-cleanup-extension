@@ -102,7 +102,8 @@ winnow/
       ├─ mailbox/                      # no UI, so no feature/ folder
       │  └─ data-access/
       │     ├─ adapters/               # gmail-mailbox.adapter, gmail-api.client, gmail-api.mappers,
-      │     │                          # chrome-identity-token.adapter
+      │     │                          # quota.limiter, chrome-identity-token.adapter,
+      │     │                          # mailbox.database + message-cache.repository (Dexie)
       │     ├─ constants/              # system-labels.constants (INBOX, UNREAD, CATEGORY_*)
       │     ├─ errors/                 # mailbox.errors (MailboxNotConnectedError)
       │     ├─ types/                  # mailbox.types (Message, Label, Sender, Mailbox port), access-token.types
@@ -205,7 +206,7 @@ interface Classifier {
 }
 ```
 
-`DecisionLog` and `UndoLog` are small repository ports, so the Dexie implementation can be replaced by a server-backed one later. `AccessTokenProvider` (mailbox) is the seam for other browsers.
+`DecisionLog` and `UndoLog` are small repository ports, so the Dexie implementation can be replaced by a server-backed one later. `AccessTokenProvider` (mailbox) is the seam for other browsers. `MessageCache` (mailbox) keeps metadata on the device; an Outlook adapter would sync it with its own change cursor.
 
 ### 4.7 Gmail adapter
 
@@ -215,6 +216,10 @@ interface Classifier {
 - **Quota:** Gmail allows **6,000 units per user per minute**, and per-user limits can't be raised ([quota page](https://developers.google.com/workspace/gmail/api/reference/quota)). Costs: `messages.get` 20, `messages.list` 5, `batchModify` 50 (for up to 1,000 messages), `history.list` 2 (and `messages.trash` 20, which Winnow doesn't use). So reading is the expensive part: about 300 messages a minute at most.
 - **Pacing:** `GmailApiClient` charges every call its cost against a token bucket (`quota.limiter.ts`): 4,800 units a minute, bursts up to 600. That is at most 5,400 in any minute, under Google's 6,000, and about 240 messages read per minute. Numbers live in `gmail-quota.constants.ts`.
 - **Rate limits:** if Gmail still answers 429, a 403 `rateLimitExceeded`/`userRateLimitExceeded`, or a 5xx, the client retries with truncated exponential backoff: 1 s doubling to 32 s, plus jitter, 6 retries (about a minute). It honors `Retry-After`, and on a rate limit pauses all requests, not just the failed one. Every call is idempotent, so retries are safe.
+- **Metadata cache:** every message read is kept in IndexedDB (`winnow-mailbox` database). Sender, subject, snippet and date never change, so only labels need syncing. Before each listing, `history.list` (2 units per page) brings the cache up to date from the last `historyId`, applying label changes and deletions. That includes Winnow's own trash/archive/label changes. Then only IDs not in the cache are read (20 units each). A rescan of 1,000 known messages costs about 15 units instead of 20,000.
+  - **Starting over:** the cache is cleared and refilled when Gmail no longer keeps history that old (404; Google promises about a week), or when `MESSAGE_FORMAT_VERSION` changes. Bump that constant whenever `METADATA_HEADERS` or `toMessage` change.
+  - **Order:** the sync cursor comes from `users.getProfile` before the first read. Changes made while the cache fills up are replayed on the next sync, which is harmless: adding or removing a label twice is a no-op.
+  - **No pruning yet:** messages that leave the inbox stay cached. Fine for one inbox (about 1 KB per message); revisit if it grows.
 - **Where to watch it:** Cloud console → APIs & Services → Enabled APIs & services → Gmail API → **Quotas & System Limits** (usage) and **Metrics** (errors by method).
 - **Client:** plain `fetch` with a small typed wrapper. Not `googleapis` (Node-only) or the `gapi` script (MV3 bans remotely hosted code).
 
@@ -233,9 +238,10 @@ interface Classifier {
 |---|---|---|
 | Settings (API key, preferences) | `chrome.storage.local` via WXT storage | Phase 2 |
 | Undo log (newest 20 batches), decision log | IndexedDB (Dexie), database `winnow` | Phase 1 ✅ |
+| Message metadata cache + sync cursor | IndexedDB (Dexie), database `winnow-mailbox` | Phase 1 ✅ |
 | AI suggestion cache (by message ID) | IndexedDB (Dexie) | Phase 2 |
 
-We don't cache message metadata: we fetch it fresh on each scan, and add a cache only if that turns out to be slow.
+Each feature owns its database, so their schemas evolve independently.
 
 ### 4.10 Safety & privacy
 
@@ -247,7 +253,7 @@ We don't cache message metadata: we fetch it fresh on each scan, and add a cache
   - output is validated against the action enum and the list of label IDs that exist;
   - AI reasons are rendered as plain text, never HTML;
   - a human reviews before anything is applied.
-- **What stays in the browser.** The decision log keeps sender and subject of each message you acted on, in IndexedDB, for Phase 3 learning. It is never synced or sent anywhere.
+- **What stays in the browser.** The message cache keeps sender, subject, snippet, date and labels of every scanned message; the decision log keeps sender and subject of each message you acted on. Both live in IndexedDB in this Chrome profile, are never synced or sent anywhere, and go away when the extension is removed. Snippets can hold sensitive text (2FA codes): Phase 2's Settings view should offer "Forget cached mail".
 - **What leaves the browser.** Only sender, subject, snippet and your label names go to Anthropic. Snippets can still contain sensitive text (for example a 2FA code), and the Settings view says this plainly.
 - **API key.** It's stored in `chrome.storage.local`, which is plaintext in the Chrome profile on disk. That's acceptable for a personal tool. It's never synced or logged, and it must never be committed to the repo or pasted into chats.
 - **Least privilege.**
@@ -313,6 +319,7 @@ We don't cache message metadata: we fetch it fresh on each scan, and add a cache
 - **Actions** apply to what is loaded: a whole card ("All 23: Trash"), a selection (sticky bar at the bottom), or the rule suggestions (per card, or "Apply all").
 - **Backlog:** "Load all from sender" adds everything that sender has in the inbox (up to 1,000), so one click then clears all of it.
 - **Built-in rules:** unread promotions older than 30 days → trash. Social notifications older than 30 days → archive. Newsletters older than 90 days → archive.
+- **Repeat scans:** messages read before come from the local cache, kept in sync through Gmail's history. Only new messages cost quota.
 - **Undo:** the bottom bar shows the last batch ("Trashed 23 messages from Medium") with an Undo button. It survives closing the panel. Messages come back in the list if they were removed in the same session; otherwise rescan.
 
 Still open (decide in Phase 3): whether **auto-apply** should ever happen. Recommendation: only for rules the user created or confirmed, never for raw AI output.

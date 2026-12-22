@@ -4,7 +4,8 @@ import { ref } from 'vue';
 defineProps<{ disabled: boolean }>();
 const emit = defineEmits<{ scan: [filter: string, limit: number] }>();
 
-// Gmail lets Winnow read about 240 messages a minute (see gmail-quota.constants.ts).
+// Gmail lets Winnow read about 240 new messages a minute (see gmail-quota.constants.ts).
+// The estimates are for a first scan; cached messages cost nothing.
 const LIMITS = [200, 500, 1000];
 
 const filter = ref('');
@@ -31,7 +32,8 @@ const limit = ref(200);
     </div>
     <p class="text-xs text-gray-500">
       Scans the newest messages in your inbox. Starred mail is always skipped. Gmail limits how fast
-      Winnow may read: about 240 messages a minute.
+      Winnow may read new messages (about 240 a minute); ones it has seen before come from a local
+      cache, so rescans are quick.
     </p>
   </form>
 </template>

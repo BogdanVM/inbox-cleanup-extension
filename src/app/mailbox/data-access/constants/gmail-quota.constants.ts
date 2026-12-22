@@ -14,6 +14,8 @@ export const GMAIL_QUOTA_COST = {
   getProfile: 1,
   labelsList: 1,
   messagesList: 5,
+  /** Per page of changes since the last sync. */
+  historyList: 2,
   /** With format=metadata or minimal. Full, raw or html would cost 60. */
   messagesGet: 20,
   /** For up to 1,000 messages. Also how Winnow trashes (messages.trash would cost 20 each). */

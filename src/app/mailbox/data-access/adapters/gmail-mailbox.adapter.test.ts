@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MailboxNotConnectedError } from '../errors/mailbox.errors';
 import type { AccessTokenProvider } from '../types/access-token.types';
-import { GmailApiError } from './gmail-api.client';
+import { InMemoryMessageCache } from '../testing/in-memory-message-cache.fakes';
+import { GmailApiError, type GmailApiClientOptions } from './gmail-api.client';
+import { MESSAGE_FORMAT_VERSION } from './gmail-api.mappers';
 import { GmailMailbox } from './gmail-mailbox.adapter';
 
 /** Records every wait instead of sleeping, and every quota take, so tests run instantly. */
@@ -26,6 +28,14 @@ function fakePacing() {
 }
 
 const NO_WAIT = { sleep: async () => {} };
+
+function gmailMailbox(
+  tokens: AccessTokenProvider = fakeTokens(),
+  client: GmailApiClientOptions = NO_WAIT,
+  cache = new InMemoryMessageCache(),
+) {
+  return new GmailMailbox({ tokens, cache, client });
+}
 
 function fakeTokens(): AccessTokenProvider & { issued: string[]; invalidated: string[] } {
   let counter = 0;
@@ -73,12 +83,24 @@ function stubFetch(handler: (call: Call) => [number, unknown?, Record<string, st
   return calls;
 }
 
-const rawMessage = (id: string) => ({
+const rawMessage = (id: string, labelIds: string[] = ['INBOX']) => ({
   id,
   threadId: `t-${id}`,
+  labelIds,
   internalDate: '0',
   payload: { headers: [{ name: 'Subject', value: `Subject ${id}` }] },
 });
+
+const path = (call: Call) => call.url.pathname.replace(/^.*\/users\/me/, '');
+
+/** Answers the cache-sync calls (profile, history) and hands everything else to `handler`. */
+function syncing(handler: (call: Call) => [number, unknown?, Record<string, string>?]) {
+  return (call: Call): [number, unknown?, Record<string, string>?] => {
+    if (path(call) === '/profile') return [200, { emailAddress: 'me@x.io', historyId: '100' }];
+    if (path(call) === '/history') return [200, { historyId: '100' }];
+    return handler(call);
+  };
+}
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -87,32 +109,36 @@ afterEach(() => {
 
 describe('GmailMailbox.listMessages', () => {
   it('pages through results up to the limit, keeps order and skips deleted messages', async () => {
-    stubFetch(({ url }) => {
-      if (url.pathname.endsWith('/messages')) {
-        expect(url.searchParams.get('q')).toBe('in:inbox');
-        return url.searchParams.get('pageToken') === 'p2'
-          ? [200, { messages: [{ id: 'c' }, { id: 'd' }] }]
-          : [200, { messages: [{ id: 'a' }, { id: 'b' }], nextPageToken: 'p2' }];
-      }
-      const id = url.pathname.split('/').pop()!;
-      if (id === 'b') return [404, { error: 'not found' }];
-      return [200, rawMessage(id)];
-    });
+    stubFetch(
+      syncing(({ url }) => {
+        if (url.pathname.endsWith('/messages')) {
+          expect(url.searchParams.get('q')).toBe('in:inbox');
+          return url.searchParams.get('pageToken') === 'p2'
+            ? [200, { messages: [{ id: 'c' }, { id: 'd' }] }]
+            : [200, { messages: [{ id: 'a' }, { id: 'b' }], nextPageToken: 'p2' }];
+        }
+        const id = url.pathname.split('/').pop()!;
+        if (id === 'b') return [404, { error: 'not found' }];
+        return [200, rawMessage(id)];
+      }),
+    );
 
-    const messages = await new GmailMailbox(fakeTokens(), NO_WAIT).listMessages('in:inbox', 3);
+    const messages = await gmailMailbox(fakeTokens(), NO_WAIT).listMessages('in:inbox', 3);
 
     expect(messages.map((m) => m.subject)).toEqual(['Subject a', 'Subject c']);
   });
 
   it('asks only for the metadata headers it maps and reports progress', async () => {
-    const calls = stubFetch(({ url }) =>
-      url.pathname.endsWith('/messages')
-        ? [200, { messages: [{ id: 'a' }, { id: 'b' }] }]
-        : [200, rawMessage(url.pathname.split('/').pop()!)],
+    const calls = stubFetch(
+      syncing(({ url }) =>
+        url.pathname.endsWith('/messages')
+          ? [200, { messages: [{ id: 'a' }, { id: 'b' }] }]
+          : [200, rawMessage(url.pathname.split('/').pop()!)],
+      ),
     );
     const progress: string[] = [];
 
-    await new GmailMailbox(fakeTokens(), NO_WAIT).listMessages('in:inbox', 10, (p) =>
+    await gmailMailbox(fakeTokens(), NO_WAIT).listMessages('in:inbox', 10, (p) =>
       progress.push(`${p.loaded}/${p.total}`),
     );
 
@@ -130,7 +156,7 @@ describe('GmailMailbox.listMessages', () => {
 describe('GmailMailbox changes', () => {
   it('trashes by adding TRASH and removing INBOX in one call, and untrashes by removing TRASH', async () => {
     const calls = stubFetch(() => [204]);
-    const mailbox = new GmailMailbox(fakeTokens(), NO_WAIT);
+    const mailbox = gmailMailbox(fakeTokens(), NO_WAIT);
 
     await mailbox.trash(['a', 'b']);
     await mailbox.untrash(['a', 'b']);
@@ -147,7 +173,7 @@ describe('GmailMailbox changes', () => {
   it('sends nothing for an empty list', async () => {
     const calls = stubFetch(() => [204]);
 
-    await new GmailMailbox(fakeTokens(), NO_WAIT).trash([]);
+    await gmailMailbox(fakeTokens(), NO_WAIT).trash([]);
 
     expect(calls).toHaveLength(0);
   });
@@ -156,7 +182,7 @@ describe('GmailMailbox changes', () => {
     const calls = stubFetch(() => [204]);
     const ids = Array.from({ length: 1001 }, (_, i) => `m${i}`);
 
-    await new GmailMailbox(fakeTokens(), NO_WAIT).modifyLabels(ids, {
+    await gmailMailbox(fakeTokens(), NO_WAIT).modifyLabels(ids, {
       add: ['Label_1'],
       remove: ['INBOX'],
     });
@@ -174,7 +200,7 @@ describe('GmailMailbox changes', () => {
   it('skips the request when there is nothing to change', async () => {
     const calls = stubFetch(() => [204]);
 
-    await new GmailMailbox(fakeTokens(), NO_WAIT).modifyLabels(['a'], {});
+    await gmailMailbox(fakeTokens(), NO_WAIT).modifyLabels(['a'], {});
 
     expect(calls).toHaveLength(0);
   });
@@ -187,7 +213,7 @@ describe('GmailMailbox token handling', () => {
       token === 'token-1' ? [401, { error: 'expired' }] : [200, { emailAddress: 'me@x.io' }],
     );
 
-    const account = await new GmailMailbox(tokens, NO_WAIT).getAccount();
+    const account = await gmailMailbox(tokens, NO_WAIT).getAccount();
 
     expect(account.email).toBe('me@x.io');
     expect(tokens.invalidated).toEqual(['token-1']);
@@ -201,7 +227,7 @@ describe('GmailMailbox token handling', () => {
       invalidate: async () => {},
     };
 
-    await expect(new GmailMailbox(tokens).listLabels()).rejects.toBeInstanceOf(
+    await expect(gmailMailbox(tokens).listLabels()).rejects.toBeInstanceOf(
       MailboxNotConnectedError,
     );
   });
@@ -211,13 +237,14 @@ describe('GmailMailbox quota pacing', () => {
   it('charges each call its Gmail quota cost before sending it', async () => {
     stubFetch(({ url, method }) => {
       if (method === 'POST') return [204];
-      if (url.pathname.endsWith('/profile')) return [200, { emailAddress: 'me@x.io' }];
+      if (url.pathname.endsWith('/profile'))
+        return [200, { emailAddress: 'me@x.io', historyId: '1' }];
       if (url.pathname.endsWith('/labels')) return [200, { labels: [] }];
       if (url.pathname.endsWith('/messages')) return [200, { messages: [{ id: 'a' }] }];
       return [200, rawMessage('a')];
     });
     const pacing = fakePacing();
-    const mailbox = new GmailMailbox(fakeTokens(), pacing);
+    const mailbox = gmailMailbox(fakeTokens(), pacing);
 
     await mailbox.getAccount();
     await mailbox.listLabels();
@@ -227,7 +254,8 @@ describe('GmailMailbox quota pacing', () => {
     await mailbox.modifyLabels(['a'], { remove: ['INBOX'] });
 
     // Trash and untrash go through batchModify: 50 units each, however many messages.
-    expect(pacing.costs).toEqual([1, 1, 5, 20, 50, 50, 50]);
+    // listMessages: profile (sync start) 1, list 5, one message 20.
+    expect(pacing.costs).toEqual([1, 1, 1, 5, 20, 50, 50, 50]);
   });
 
   it('backs off 1 s, 2 s, 4 s… on rate limits and pauses all requests', async () => {
@@ -240,7 +268,7 @@ describe('GmailMailbox quota pacing', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const pacing = fakePacing();
 
-    await new GmailMailbox(fakeTokens(), pacing).listLabels();
+    await gmailMailbox(fakeTokens(), pacing).listLabels();
 
     expect(pacing.slept).toEqual([1_000, 2_000, 4_000]);
     expect(pacing.exhausted).toBe(3);
@@ -256,7 +284,9 @@ describe('GmailMailbox quota pacing', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const pacing = fakePacing();
 
-    await new GmailMailbox(fakeTokens(), pacing).listLabels().catch(() => {});
+    await gmailMailbox(fakeTokens(), pacing)
+      .listLabels()
+      .catch(() => {});
 
     expect(pacing.slept).toEqual([45_000, 2_000, 4_000, 8_000, 16_000, 32_000]);
     expect(pacing.exhausted).toBe(1); // a 500 is a server error, not a rate limit
@@ -265,7 +295,7 @@ describe('GmailMailbox quota pacing', () => {
   it('gives up after the last retry with a readable message', async () => {
     const calls = stubFetch(() => [429, { error: 'rateLimitExceeded' }]);
 
-    const error = await new GmailMailbox(fakeTokens(), { ...fakePacing(), maxRetries: 2 })
+    const error = await gmailMailbox(fakeTokens(), { ...fakePacing(), maxRetries: 2 })
       .listLabels()
       .catch((e: unknown) => e);
 
@@ -279,9 +309,130 @@ describe('GmailMailbox quota pacing', () => {
   it('does not retry errors that waiting cannot fix', async () => {
     const calls = stubFetch(() => [400, { error: 'invalid query' }]);
 
-    await expect(new GmailMailbox(fakeTokens(), fakePacing()).listLabels()).rejects.toThrow(
+    await expect(gmailMailbox(fakeTokens(), fakePacing()).listLabels()).rejects.toThrow(
       'Gmail API error 400',
     );
     expect(calls).toHaveLength(1);
   });
 });
+
+describe('GmailMailbox message cache', () => {
+  it('reads each message once, then keeps its labels in sync through history', async () => {
+    const cache = new InMemoryMessageCache();
+    let scans = 0;
+    const calls = stubFetch((call) => {
+      const at = path(call);
+      if (at === '/profile') return [200, { historyId: '100' }];
+      if (at === '/history') {
+        return [
+          200,
+          {
+            history: [
+              { labelsRemoved: [{ message: { id: 'a' }, labelIds: ['UNREAD'] }] },
+              { messagesDeleted: [{ message: { id: 'b' } }] },
+            ],
+            historyId: '120',
+          },
+        ];
+      }
+      if (at === '/messages') {
+        scans++;
+        return [
+          200,
+          { messages: scans === 1 ? [{ id: 'a' }, { id: 'b' }] : [{ id: 'a' }, { id: 'c' }] },
+        ];
+      }
+      return [200, rawMessage(at.split('/').pop()!, ['INBOX', 'UNREAD'])];
+    });
+    const mailbox = gmailMailbox(fakeTokens(), NO_WAIT, cache);
+
+    await mailbox.listMessages('in:inbox', 10);
+    const second = await mailbox.listMessages('in:inbox', 10);
+
+    const reads = calls.filter((c) => /^\/messages\/\w+$/.test(path(c))).map(path);
+    expect(reads).toEqual(['/messages/a', '/messages/b', '/messages/c']);
+
+    const history = calls.find((c) => path(c) === '/history')!;
+    expect(history.url.searchParams.get('startHistoryId')).toBe('100');
+    expect(history.url.searchParams.getAll('historyTypes')).toEqual([
+      'labelAdded',
+      'labelRemoved',
+      'messageDeleted',
+    ]);
+
+    expect(second.map((m) => [m.id, m.isUnread])).toEqual([
+      ['a', false],
+      ['c', true],
+    ]);
+    expect([...cache.messages.keys()].sort()).toEqual(['a', 'c']);
+    expect(cache.syncState).toEqual({ cursor: '120', format: MESSAGE_FORMAT_VERSION });
+  });
+
+  it('counts cached messages as loaded right away', async () => {
+    const cache = new InMemoryMessageCache();
+    stubFetch(
+      syncing(({ url }) =>
+        url.pathname.endsWith('/messages')
+          ? [200, { messages: [{ id: 'a' }, { id: 'b' }] }]
+          : [200, rawMessage(url.pathname.split('/').pop()!)],
+      ),
+    );
+    const mailbox = gmailMailbox(fakeTokens(), NO_WAIT, cache);
+    await mailbox.listMessages('from:x', 1); // caches "a"
+    const progress: string[] = [];
+
+    await mailbox.listMessages('in:inbox', 10, (p) => progress.push(`${p.loaded}/${p.total}`));
+
+    expect(progress).toEqual(['1/2', '2/2']);
+  });
+
+  it('starts over when Gmail no longer keeps history that old', async () => {
+    const cache = new InMemoryMessageCache();
+    cache.syncState = { cursor: '5', format: MESSAGE_FORMAT_VERSION };
+    await cache.putMany([{ ...toStaleMessage('a') }]);
+    const calls = stubFetch((call) => {
+      const at = path(call);
+      if (at === '/history') return [404, { error: 'Requested entity was not found.' }];
+      if (at === '/profile') return [200, { historyId: '200' }];
+      if (at === '/messages') return [200, { messages: [{ id: 'a' }] }];
+      return [200, rawMessage('a')];
+    });
+
+    const [message] = await gmailMailbox(fakeTokens(), NO_WAIT, cache).listMessages('in:inbox', 10);
+
+    expect(calls.map(path)).toEqual(['/history', '/profile', '/messages', '/messages/a']);
+    expect(message!.subject).toBe('Subject a');
+    expect(cache.syncState).toEqual({ cursor: '200', format: MESSAGE_FORMAT_VERSION });
+  });
+
+  it('drops a cache written in another format without asking for history', async () => {
+    const cache = new InMemoryMessageCache();
+    cache.syncState = { cursor: '5', format: MESSAGE_FORMAT_VERSION - 1 };
+    await cache.putMany([toStaleMessage('a')]);
+    const calls = stubFetch(
+      syncing(({ url }) =>
+        url.pathname.endsWith('/messages')
+          ? [200, { messages: [{ id: 'a' }] }]
+          : [200, rawMessage('a')],
+      ),
+    );
+
+    await gmailMailbox(fakeTokens(), NO_WAIT, cache).listMessages('in:inbox', 10);
+
+    expect(calls.map(path)).toEqual(['/profile', '/messages', '/messages/a']);
+  });
+});
+
+function toStaleMessage(id: string) {
+  return {
+    id,
+    threadId: `t-${id}`,
+    sender: { name: '', email: '', domain: '' },
+    subject: 'stale',
+    snippet: '',
+    receivedAt: new Date(0),
+    labelIds: ['INBOX'],
+    isUnread: false,
+    isMailingList: false,
+  };
+}

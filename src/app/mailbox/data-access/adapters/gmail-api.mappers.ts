@@ -1,5 +1,6 @@
-import { SystemLabelId } from '../constants/system-labels.constants';
-import type { Label, Message } from '../types/mailbox.types';
+import type { Label, Message, MessageId } from '../types/mailbox.types';
+import type { LabelDelta } from '../types/message-cache.types';
+import { withLabelIds } from '../utils/message-labels.utils';
 import { parseSender } from '../utils/sender-parsing.utils';
 
 // Raw Gmail API shapes, reduced to the fields we read.
@@ -19,26 +20,72 @@ export interface GmailMessage {
   payload?: { headers?: { name: string; value: string }[] };
 }
 
+interface GmailHistoryLabelChange {
+  message: { id: string };
+  labelIds: string[];
+}
+
+export interface GmailHistoryRecord {
+  messagesDeleted?: { message: { id: string } }[];
+  labelsAdded?: GmailHistoryLabelChange[];
+  labelsRemoved?: GmailHistoryLabelChange[];
+}
+
+export interface GmailHistoryPage {
+  history?: GmailHistoryRecord[];
+  nextPageToken?: string;
+  /** The mailbox's current history ID. */
+  historyId: string;
+}
+
+/** The history record types the cache needs. New messages are found by listing instead. */
+export const HISTORY_TYPES = ['labelAdded', 'labelRemoved', 'messageDeleted'] as const;
+
 /** Headers requested with `format=metadata`. Everything else stays on Google's side. */
 export const METADATA_HEADERS = ['From', 'Subject', 'List-Unsubscribe'] as const;
+
+/**
+ * Version of what toMessage produces. Bump it when METADATA_HEADERS or toMessage change:
+ * cached messages are then read again.
+ */
+export const MESSAGE_FORMAT_VERSION = 1;
 
 export function toLabel(raw: GmailLabel): Label {
   return { id: raw.id, name: raw.name, type: raw.type };
 }
 
 export function toMessage(raw: GmailMessage): Message {
-  const labelIds = raw.labelIds ?? [];
-  return {
+  const message: Message = {
     id: raw.id,
     threadId: raw.threadId,
     sender: parseSender(header(raw, 'From')),
     subject: header(raw, 'Subject'),
     snippet: decodeHtmlEntities(raw.snippet ?? ''),
     receivedAt: new Date(Number(raw.internalDate)),
-    labelIds,
-    isUnread: labelIds.includes(SystemLabelId.Unread),
+    labelIds: [],
+    isUnread: false,
     isMailingList: header(raw, 'List-Unsubscribe') !== '',
   };
+  return withLabelIds(message, raw.labelIds ?? []);
+}
+
+/** History records → what the cache must change, in the order Gmail recorded it. */
+export function toCacheChanges(history: readonly GmailHistoryRecord[]): {
+  labelDeltas: LabelDelta[];
+  deletedIds: MessageId[];
+} {
+  const labelDeltas: LabelDelta[] = [];
+  const deletedIds: MessageId[] = [];
+  for (const record of history) {
+    for (const { message, labelIds } of record.labelsAdded ?? []) {
+      labelDeltas.push({ id: message.id, add: labelIds, remove: [] });
+    }
+    for (const { message, labelIds } of record.labelsRemoved ?? []) {
+      labelDeltas.push({ id: message.id, add: [], remove: labelIds });
+    }
+    for (const { message } of record.messagesDeleted ?? []) deletedIds.push(message.id);
+  }
+  return { labelDeltas, deletedIds };
 }
 
 function header(raw: GmailMessage, name: (typeof METADATA_HEADERS)[number]): string {
