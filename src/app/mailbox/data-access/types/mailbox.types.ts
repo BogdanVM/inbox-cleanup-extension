@@ -61,8 +61,12 @@ export interface Mailbox {
     limit: number,
     onProgress?: (progress: ListProgress) => void,
   ): Promise<Message[]>;
-  /** Moves messages to the trash, where they stay recoverable for 30 days. Never deletes. */
+  /**
+   * Moves messages to the trash and out of the inbox. They stay recoverable for 30 days.
+   * Never deletes.
+   */
   trash(ids: MessageId[]): Promise<void>;
+  /** Takes messages out of the trash. Doesn't put them back in the inbox: add INBOX for that. */
   untrash(ids: MessageId[]): Promise<void>;
   modifyLabels(ids: MessageId[], changes: LabelChanges): Promise<void>;
 }

@@ -16,7 +16,6 @@ export const GMAIL_QUOTA_COST = {
   messagesList: 5,
   /** With format=metadata or minimal. Full, raw or html would cost 60. */
   messagesGet: 20,
-  messagesTrash: 20,
-  messagesUntrash: 5,
+  /** For up to 1,000 messages. Also how Winnow trashes (messages.trash would cost 20 each). */
   messagesBatchModify: 50,
 } as const;

@@ -56,7 +56,7 @@ export function planMailboxChanges(decisions: readonly Decision[]): MailboxChang
     apply.push(modifyLabels(all, [labelId], [SystemLabelId.Inbox]));
     if (newlyLabeled.length) revert.push(modifyLabels(newlyLabeled, [], [labelId]));
   }
-  // Last, so it runs after untrash: Gmail doesn't promise that untrash restores INBOX.
+  // Last, after untrash: trash takes messages out of the inbox, and untrash doesn't put them back.
   if (leftInbox.length) {
     revert.push(modifyLabels(leftInbox, [SystemLabelId.Inbox], []));
   }

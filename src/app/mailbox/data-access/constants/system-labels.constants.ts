@@ -5,6 +5,7 @@
 export const SystemLabelId = {
   Inbox: 'INBOX',
   Unread: 'UNREAD',
+  Trash: 'TRASH',
   Promotions: 'CATEGORY_PROMOTIONS',
   Social: 'CATEGORY_SOCIAL',
 } as const;

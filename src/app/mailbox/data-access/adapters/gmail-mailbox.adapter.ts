@@ -1,4 +1,5 @@
 import { GMAIL_QUOTA_COST as COST } from '../constants/gmail-quota.constants';
+import { SystemLabelId } from '../constants/system-labels.constants';
 import type { AccessTokenProvider } from '../types/access-token.types';
 import type {
   Account,
@@ -64,18 +65,15 @@ export class GmailMailbox implements Mailbox {
     return messages.filter((message): message is Message => message !== null);
   }
 
+  // Trash is the TRASH label (Gmail's labels guide lists it as manually applicable). Setting it
+  // with batchModify costs 50 units per 1,000 messages; messages.trash costs 20 per message.
+  // INBOX is removed too, which is what Gmail's own Delete looks like from the inbox.
   async trash(ids: MessageId[]): Promise<void> {
-    // Gmail has no batch trash. batchModify could add the TRASH label, but messages.trash is
-    // the documented way, and it needs only the gmail.modify scope.
-    await mapInParallel(ids, PARALLEL_REQUESTS, (id) =>
-      skipDeleted(this.client.post<GmailMessage>(`/messages/${id}/trash`, COST.messagesTrash)),
-    );
+    await this.modifyLabels(ids, { add: [SystemLabelId.Trash], remove: [SystemLabelId.Inbox] });
   }
 
   async untrash(ids: MessageId[]): Promise<void> {
-    await mapInParallel(ids, PARALLEL_REQUESTS, (id) =>
-      skipDeleted(this.client.post<GmailMessage>(`/messages/${id}/untrash`, COST.messagesUntrash)),
-    );
+    await this.modifyLabels(ids, { remove: [SystemLabelId.Trash] });
   }
 
   async modifyLabels(ids: MessageId[], { add = [], remove = [] }: LabelChanges): Promise<void> {

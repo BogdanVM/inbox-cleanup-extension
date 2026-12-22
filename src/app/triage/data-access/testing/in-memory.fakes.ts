@@ -68,8 +68,10 @@ export class InMemoryMailbox implements Mailbox {
     return found.map((message) => structuredClone(message));
   }
 
+  /** Like Gmail: trashed messages also leave the inbox, and untrash doesn't bring them back. */
   async trash(ids: MessageId[]): Promise<void> {
     for (const id of ids) this.trashed.add(id);
+    await this.modifyLabels(ids, { remove: ['INBOX'] });
   }
 
   async untrash(ids: MessageId[]): Promise<void> {

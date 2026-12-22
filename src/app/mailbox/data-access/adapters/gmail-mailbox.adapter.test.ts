@@ -128,18 +128,28 @@ describe('GmailMailbox.listMessages', () => {
 });
 
 describe('GmailMailbox changes', () => {
-  it('trashes and untrashes one message at a time, skipping deleted ones', async () => {
-    const calls = stubFetch(({ url }) =>
-      url.pathname.includes('/gone/') ? [404, { error: 'not found' }] : [200, rawMessage('x')],
-    );
+  it('trashes by adding TRASH and removing INBOX in one call, and untrashes by removing TRASH', async () => {
+    const calls = stubFetch(() => [204]);
     const mailbox = new GmailMailbox(fakeTokens(), NO_WAIT);
 
-    await mailbox.trash(['a', 'gone']);
-    await mailbox.untrash(['a']);
+    await mailbox.trash(['a', 'b']);
+    await mailbox.untrash(['a', 'b']);
 
-    expect(calls.map((c) => `${c.method} ${c.url.pathname.replace(/^.*\/users\/me/, '')}`)).toEqual(
-      ['POST /messages/a/trash', 'POST /messages/gone/trash', 'POST /messages/a/untrash'],
-    );
+    expect(calls.map((c) => [c.url.pathname.replace(/^.*\/users\/me/, ''), c.body])).toEqual([
+      [
+        '/messages/batchModify',
+        { ids: ['a', 'b'], addLabelIds: ['TRASH'], removeLabelIds: ['INBOX'] },
+      ],
+      ['/messages/batchModify', { ids: ['a', 'b'], addLabelIds: [], removeLabelIds: ['TRASH'] }],
+    ]);
+  });
+
+  it('sends nothing for an empty list', async () => {
+    const calls = stubFetch(() => [204]);
+
+    await new GmailMailbox(fakeTokens(), NO_WAIT).trash([]);
+
+    expect(calls).toHaveLength(0);
   });
 
   it('modifies labels in chunks of 1000 and handles the empty response', async () => {
@@ -216,7 +226,8 @@ describe('GmailMailbox quota pacing', () => {
     await mailbox.untrash(['a']);
     await mailbox.modifyLabels(['a'], { remove: ['INBOX'] });
 
-    expect(pacing.costs).toEqual([1, 1, 5, 20, 20, 5, 50]);
+    // Trash and untrash go through batchModify: 50 units each, however many messages.
+    expect(pacing.costs).toEqual([1, 1, 5, 20, 50, 50, 50]);
   });
 
   it('backs off 1 s, 2 s, 4 s… on rate limits and pauses all requests', async () => {

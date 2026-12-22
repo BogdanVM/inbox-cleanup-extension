@@ -85,6 +85,7 @@ describe('TriageService.applyDecisions and undoLast', () => {
     await service.applyDecisions(decisions);
 
     expect([...mailbox.trashed]).toEqual(['t']);
+    expect(mailbox.labelsOf('t')).toEqual(['UNREAD']); // trash also left the inbox
     expect(mailbox.labelsOf('a')).toEqual([]);
     expect(mailbox.labelsOf('l')).toEqual(['Label_work']);
     expect(mailbox.labelsOf('k')).toEqual(['INBOX']);
