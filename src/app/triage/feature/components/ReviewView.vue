@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useTriageStore } from '../../data-access/store/triage.store';
 import BusyStatus from './BusyStatus.vue';
 import ScanForm from './ScanForm.vue';
@@ -10,25 +10,39 @@ import UndoBar from './UndoBar.vue';
 
 const store = useTriageStore();
 const isBusy = computed(() => store.busy !== undefined);
+const showScanOptions = ref(false);
+const scanToggle = ref<HTMLButtonElement>();
+
+async function scan(filter: string, limit: number) {
+  await store.scan(filter, limit);
+  if (!store.error) {
+    showScanOptions.value = false;
+    if (document.activeElement === document.body) scanToggle.value?.focus();
+  }
+}
 
 onMounted(store.start);
 </script>
 
 <template>
   <div class="flex min-h-screen flex-col">
-    <header class="border-b border-gray-200 px-4 py-3">
-      <h1 class="text-base font-semibold">Winnow</h1>
-      <p v-if="store.account" class="truncate text-xs text-gray-500">{{ store.account.email }}</p>
+    <header class="panel-header">
+      <div class="flex min-w-0 items-center gap-2">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div class="min-w-0">
+          <h1 class="leading-tight font-bold">Winnow</h1>
+          <p v-if="store.account" class="muted truncate text-xs" :title="store.account.email">
+            {{ store.account.email }}
+          </p>
+        </div>
+      </div>
+      <slot name="header-actions" />
     </header>
 
-    <main class="flex flex-1 flex-col gap-4 p-4">
-      <div
-        v-if="store.error"
-        role="alert"
-        class="flex items-start justify-between gap-2 rounded border border-red-200 bg-red-50 px-3 py-2 text-red-800"
-      >
-        <p class="min-w-0 break-words">{{ store.error }}</p>
-        <button type="button" class="shrink-0 text-xs underline" @click="store.dismissError">
+    <main class="flex flex-1 flex-col gap-3 p-3">
+      <div v-if="store.error" role="alert" class="panel-alert">
+        <p class="min-w-0 wrap-break-word">{{ store.error }}</p>
+        <button type="button" class="text-action shrink-0" @click="store.dismissError">
           Dismiss
         </button>
       </div>
@@ -38,39 +52,60 @@ onMounted(store.start);
         <button v-else type="button" class="btn self-start" @click="store.start">Try again</button>
       </template>
 
-      <section v-else-if="store.status === 'disconnected'" class="flex flex-col items-start gap-3">
-        <p>Winnow needs access to your Gmail to suggest what to clean up.</p>
-        <button type="button" class="btn btn-primary" :disabled="isBusy" @click="store.connect">
+      <section v-else-if="store.status === 'disconnected'" class="panel-card flex flex-col gap-3">
+        <h2 class="section-title">Review your inbox</h2>
+        <p class="muted">
+          Connect Gmail to group your inbox by sender and review suggestions for what to clean up.
+        </p>
+        <button
+          type="button"
+          class="btn btn-primary self-start"
+          :disabled="isBusy"
+          @click="store.connect"
+        >
           Connect Gmail
         </button>
+        <BusyStatus v-if="store.busy" :busy="store.busy" />
       </section>
 
       <template v-else>
-        <ScanForm :disabled="isBusy" @scan="store.scan" />
+        <div v-if="store.hasScanned" class="review-heading">
+          <div class="flex flex-col gap-0.5">
+            <h2 class="section-title">Review inbox</h2>
+            <p class="muted text-xs">
+              {{ store.groups.length }} {{ store.groups.length === 1 ? 'sender' : 'senders' }} ·
+              {{ store.items.length }} {{ store.items.length === 1 ? 'message' : 'messages' }}
+            </p>
+          </div>
+          <button
+            ref="scanToggle"
+            type="button"
+            class="text-action"
+            aria-controls="scan-form"
+            :aria-expanded="showScanOptions"
+            @click="showScanOptions = !showScanOptions"
+          >
+            {{ showScanOptions ? 'Hide scan options' : 'New scan' }}
+          </button>
+        </div>
 
-        <p v-if="!store.hasScanned" class="text-gray-500">
-          Scan your inbox to see which senders fill it.
-        </p>
-        <template v-else>
+        <ScanForm v-show="!store.hasScanned || showScanOptions" :disabled="isBusy" @scan="scan" />
+
+        <template v-if="store.hasScanned">
           <SuggestionSummary />
 
-          <section class="flex flex-col gap-2">
-            <h2 class="text-xs font-medium tracking-wide text-gray-500 uppercase">
-              {{ store.groups.length }} senders · {{ store.items.length }} messages
-            </h2>
+          <section aria-labelledby="sender-list-heading" class="flex flex-col gap-1.5">
+            <h2 id="sender-list-heading" class="font-bold">Senders</h2>
             <SenderGroupCard v-for="group in store.groups" :key="group.key" :group="group" />
-            <p v-if="store.groups.length === 0" class="text-gray-500">
-              Nothing left from this scan.
-            </p>
+            <p v-if="store.groups.length === 0" class="muted">Nothing left from this scan.</p>
           </section>
         </template>
       </template>
     </main>
 
-    <!-- Sticky, so progress and undo stay in view wherever the list is scrolled. -->
     <footer
       v-if="store.status === 'ready' && (isBusy || store.selectedIds.size > 0 || store.lastUndo)"
-      class="sticky bottom-0 border-t border-gray-200 bg-white px-4 py-2 shadow-[0_-2px_6px_rgb(0_0_0/0.04)]"
+      class="panel-footer"
     >
       <BusyStatus v-if="store.busy" :busy="store.busy" />
       <SelectionBar v-else-if="store.selectedIds.size > 0" />

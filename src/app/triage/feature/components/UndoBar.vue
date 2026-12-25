@@ -7,8 +7,14 @@ const store = useTriageStore();
 </script>
 
 <template>
-  <div class="flex items-center justify-between gap-2 text-xs">
-    <p class="min-w-0 truncate" :title="entry.summary">{{ entry.summary }}</p>
+  <div class="flex items-center justify-between gap-3">
+    <p
+      role="status"
+      class="line-clamp-2 min-w-0 font-semibold wrap-break-word"
+      :title="entry.summary"
+    >
+      {{ entry.summary }}
+    </p>
     <button type="button" class="btn shrink-0" :disabled="!!store.busy" @click="store.undo">
       Undo
     </button>

@@ -30,6 +30,9 @@ export default defineConfig({
       client_id: GOOGLE_OAUTH_CLIENT_ID,
       scopes: ['https://www.googleapis.com/auth/gmail.modify'],
     },
-    action: { default_title: 'Open Winnow' },
+    action: {
+      default_title: 'Open Winnow',
+      default_icon: { 16: 'icon/16.png', 32: 'icon/32.png' },
+    },
   },
 });

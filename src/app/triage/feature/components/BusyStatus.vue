@@ -11,13 +11,13 @@ const percent = computed(() => {
 </script>
 
 <template>
-  <div role="status" class="flex flex-col gap-1 text-xs text-gray-600">
+  <div role="status" class="muted flex flex-col gap-1 text-xs">
     <p>
       {{ busy.label
       }}{{ busy.progress ? ` ${busy.progress.loaded} of ${busy.progress.total}` : '…' }}
     </p>
-    <div v-if="busy.progress" class="h-1 overflow-hidden rounded bg-gray-200">
-      <div class="h-full bg-gray-900 transition-[width]" :style="{ width: `${percent}%` }" />
+    <div v-if="busy.progress" class="progress-track h-1 overflow-hidden rounded">
+      <div class="progress-fill h-full transition-[width]" :style="{ width: `${percent}%` }" />
     </div>
   </div>
 </template>
